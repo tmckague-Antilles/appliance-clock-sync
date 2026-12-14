@@ -13,7 +13,21 @@ Actions read/write. The GitHub schedule stays as a backup. After an outage the c
 are right again within about 15 minutes of the power coming back. The repo is public
 for unlimited free Actions minutes; nothing secret is in it.
 
-## Power alerts
+## Power alerts (the house's power watcher)
+
+Every 2 minutes (cron-job.org) the job asks SmartThings whether the range and microwave are
+online. Both offline = power out: an urgent "Power OUT at home" push. Back online = "Power back
+at home" with how long it was out, and the clocks are reset right away (otherwise about every
+30 minutes). Each alert adds what WAPA Outage Watch's map says about Feeder 7A, so an internet
+outage (which also knocks the appliances off SmartThings) isn't mistaken for a power cut.
+
+Each run also writes the house's status and 14 days of outages to `home.enc` on the `status`
+branch, encrypted with the `HOME_KEY` secret (the same secret is set in wapa-outage-alerts,
+and a copy is in `~/.appliance-clock-sync/home_key`). WAPA Outage Watch shows it on its page
+and keeps its own 7A alerts quiet while this check is running. `seed.enc` holds outages from
+before the history was kept (encrypted with `TOKEN_KEY`); it's merged once.
+
+### Older notes
 
 When both appliances drop off SmartThings, the job sends a "Power out" push through
 ntfy.sh, and a "Power back" push with the outage length when they return. Times come
@@ -36,7 +50,7 @@ The time is set with an undocumented SmartThings command (the one behind the app
 - `tokens.enc` – current SmartThings tokens, encrypted with the `TOKEN_KEY` secret.
 - `authorize.py` – sign-in helper, only needed again if access is ever lost.
 
-Repo secrets: `ST_CLIENT_ID`, `ST_CLIENT_SECRET`, `TOKEN_KEY`, `ST_INITIAL_REFRESH_TOKEN`.
+Repo secrets: `ST_CLIENT_ID`, `ST_CLIENT_SECRET`, `TOKEN_KEY`, `ST_INITIAL_REFRESH_TOKEN`, `NTFY_TOPIC`, `HOME_KEY`.
 Repo variable: `DEVICE_IDS` (comma-separated SmartThings device IDs).
 App credentials are also kept on the Mac in `~/.appliance-clock-sync/client.json`.
 

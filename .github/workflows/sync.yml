@@ -1,8 +1,9 @@
 name: Sync appliance clocks
 
 on:
+  # The main trigger is cron-job.org calling workflow_dispatch every 2 minutes, so power
+  # alerts are quick. GitHub's own schedule (every 30 min, off the hour) is a backup only.
   schedule:
-    # Every 30 minutes, off the hour (SmartThings asks callers to avoid :00 spikes).
     - cron: "13,43 * * * *"
   workflow_dispatch:
 
@@ -33,6 +34,8 @@ jobs:
           TOKEN_KEY: ${{ secrets.TOKEN_KEY }}
           DEVICE_IDS: ${{ vars.DEVICE_IDS }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          HOME_KEY: ${{ secrets.HOME_KEY }}
+          GH_TOKEN: ${{ github.token }}   # to read WAPA Outage Watch's public status
 
       # Runs even if a clock update failed, so a renewed token is never lost.
       - name: Save renewed access
@@ -45,3 +48,22 @@ jobs:
           git commit -m "Update saved access and outage record"
           for i in 1 2 3; do git push && exit 0; sleep 5; git pull --rebase; done
           exit 1
+
+      # The house's power status (encrypted with HOME_KEY) for WAPA Outage Watch: the only
+      # commit on the "status" branch, replaced every run so history doesn't pile up.
+      - name: Publish home status
+        if: always() && hashFiles('home.enc') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pub=$(mktemp -d)
+          cp home.enc "$pub/"
+          cd "$pub"
+          git init -q -b status
+          git add home.enc
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "home status $(date -u +%FT%TZ)"
+          for try in 1 2 3; do
+            git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" status && break
+            sleep 5
+          done
