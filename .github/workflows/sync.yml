@@ -35,6 +35,8 @@ jobs:
           DEVICE_IDS: ${{ vars.DEVICE_IDS }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           HOME_KEY: ${{ secrets.HOME_KEY }}
+          HOME_HEARTBEAT: ${{ vars.HOME_HEARTBEAT }}   # updated every minute by the device at home
+          ST_ENABLED: ${{ vars.ST_ENABLED }}           # "1" only with the paid SmartThings API plan
           GH_TOKEN: ${{ github.token }}   # to read WAPA Outage Watch's public status
 
       # Runs even if a clock update failed, so a renewed token is never lost.

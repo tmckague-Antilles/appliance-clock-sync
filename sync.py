@@ -1,4 +1,9 @@
-"""Set the Samsung range and microwave clocks to the current local time via SmartThings.
+"""Home power watcher (and, with the SmartThings API plan, appliance clock sync).
+
+Power: a device at home on wall power updates the HOME_HEARTBEAT repo variable every
+minute ("<last ping epoch>,<boot epoch>"). No fresh ping = power (or internet) out.
+Clocks: only when the ST_ENABLED repo variable is "1" (SmartThings now needs a paid plan);
+otherwise the "Power back" alert says to tap Sync time in the SmartThings app.
 
 Runs on a schedule in GitHub Actions. SmartThings access tokens last 24 hours and
 each refresh token works only once, so the current pair is kept encrypted in
@@ -22,10 +27,13 @@ TOKEN_URL = "https://auth-global.api.smartthings.com/oauth/token"
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tokens.enc")
 REFRESH_MARGIN = 2 * 3600  # renew when less than 2 hours of access remain
 
-CLIENT_ID = os.environ["ST_CLIENT_ID"]
-CLIENT_SECRET = os.environ["ST_CLIENT_SECRET"]
+CLIENT_ID = os.environ.get("ST_CLIENT_ID", "")
+CLIENT_SECRET = os.environ.get("ST_CLIENT_SECRET", "")
 TOKEN_KEY = os.environ["TOKEN_KEY"]
-DEVICE_IDS = [d.strip() for d in os.environ["DEVICE_IDS"].split(",") if d.strip()]
+DEVICE_IDS = [d.strip() for d in os.environ.get("DEVICE_IDS", "").split(",") if d.strip()]
+ST_ENABLED = os.environ.get("ST_ENABLED") == "1"   # SmartThings API (paid plan since Dec 15, 2026)
+HEARTBEAT = os.environ.get("HOME_HEARTBEAT", "")    # "<last ping epoch>,<boot epoch>" from the home device
+HEARTBEAT_STALE = int(os.environ.get("HEARTBEAT_STALE_MIN", "4")) * 60  # no ping this long = out
 TIMEZONE = os.environ.get("CLOCK_TZ", "America/St_Thomas")
 HOME_KEY = os.environ.get("HOME_KEY", "")
 HOME_OUT = os.environ.get("HOME_OUT", "home.enc")   # encrypted house power status, published by the workflow
@@ -173,6 +181,30 @@ def wapa_note(wapa, out, when):
     return f"WAPA's map still lists Feeder {WATCH_FEEDER} out." if listed else ""
 
 
+def heartbeat_health(state, now):
+    """The home device's heartbeat, shaped like SmartThings health: {"home": {...}}, or None
+    if it hasn't been set up. Online = a ping within HEARTBEAT_STALE. When it comes back,
+    the time is the device's boot (power restored) if that's after the outage began,
+    otherwise its latest ping (internet came back, power never went)."""
+    try:
+        parts = [int(p) for p in HEARTBEAT.replace(" ", "").split(",") if p]
+    except ValueError:
+        print(f"HOME_HEARTBEAT isn't readable: {HEARTBEAT!r}")
+        return None
+    if not parts:
+        return None
+    last = datetime.fromtimestamp(parts[0], timezone.utc)
+    boot = datetime.fromtimestamp(parts[1], timezone.utc) if len(parts) > 1 else None
+    if (now - last).total_seconds() >= HEARTBEAT_STALE:
+        return {"home": {"state": "OFFLINE", "lastUpdatedDate": iso(last)}}
+    out_since = ((state.get("power") or {}).get("out_since"))
+    back, rebooted = last, None
+    if out_since and boot:
+        rebooted = boot > datetime.fromisoformat(out_since)
+        back = boot if rebooted else last
+    return {"home": {"state": "ONLINE", "lastUpdatedDate": iso(back), "rebooted": rebooted}}
+
+
 def check_power(state, health, now):
     """Alert on power out / back, judged by all appliances dropping off SmartThings.
 
@@ -191,7 +223,7 @@ def check_power(state, health, now):
         since = min(changed_at) if changed_at else now
         power["out_since"] = since.isoformat()
         wapa = wapa_status()
-        notify("Power OUT at home", f"Range and microwave went offline at {short(since)}. "
+        notify("Power OUT at home", f"Power went out at {short(since)}. "
                + wapa_note(wapa, True, since), priority=5, tags="rotating_light,electric_plug")
         return True, False
 
@@ -205,8 +237,18 @@ def check_power(state, health, now):
         power["out_since"] = None
         power["back_at"] = iso(back)
         wapa = wapa_status()
+        if any(h.get("rebooted") is False for h in online):
+            history.pop()   # the home device never lost power: it was the internet
+            power["history"] = [h for h in history if (h.get("end_by") or h["end"]) >= cutoff]
+            notify("Home back online", f"Home was unreachable from {short(since)} to {short(back)} "
+                   f"({span(minutes)}), but the power stayed on (the heartbeat device didn't restart), "
+                   "so it was likely the internet. No clocks to fix.", priority=3, tags="globe_with_meridians")
+            return True, False
         notify("Power back at home", f"Power came back at {short(back)}, after {span(minutes)} "
-               f"(out since {short(since)}). Clocks are being reset now. " + wapa_note(wapa, False, back),
+               f"(out since {short(since)}). "
+               + ("Clocks are being reset now. " if ST_ENABLED else
+                  "Open SmartThings and tap Sync time on the range and microwave. ")
+               + wapa_note(wapa, False, back),
                priority=3, tags="white_check_mark,bulb")
         return True, True
     return False, False
@@ -268,18 +310,30 @@ def sync_device(token, device_id, health, now):
 
 def main():
     state = load_state()
-    if state.get("expires_at", 0) - time.time() < REFRESH_MARGIN:
-        state = refresh(state)
-
-    token = state["access_token"]
-    health = {d: api(token, f"/devices/{d}/health") for d in DEVICE_IDS}
     now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+
+    token, st_health = None, {}
+    if ST_ENABLED:
+        if state.get("expires_at", 0) - time.time() < REFRESH_MARGIN:
+            state = refresh(state)
+        token = state["access_token"]
+        st_health = {d: api(token, f"/devices/{d}/health") for d in DEVICE_IDS}
+
+    # Power: the home heartbeat when it's set up, else the appliances' SmartThings status.
+    health = heartbeat_health(state, now_dt) or st_health
+    if not health:
+        print("No power source yet: set up the home heartbeat (HOME_HEARTBEAT) or ST_ENABLED=1")
+        if merge_seed(state):
+            save_state(state)
+        return
     changed, came_back = check_power(state, health, now_dt)
     if merge_seed(state) or changed:
         save_state(state)
     publish_home(state, health, now_dt)
     print(f"{short(now_dt)}: " + ", ".join(f"{d[:8]} {h.get('state')}" for d, h in health.items()))
 
+    if not ST_ENABLED:
+        return
     # Clocks: right after the power comes back, and otherwise about every half hour.
     local_now = now_dt.astimezone(ZoneInfo(TIMEZONE))
     if not (came_back or local_now.minute % CLOCK_EVERY_MINUTES < 2 or os.environ.get("FORCE_CLOCKS") == "1"):
@@ -288,7 +342,7 @@ def main():
     failed = False
     for device_id in DEVICE_IDS:
         try:
-            sync_device(token, device_id, health[device_id], now)
+            sync_device(token, device_id, st_health[device_id], now)
         except urllib.error.HTTPError as e:
             print(f"{device_id}: HTTP {e.code} {e.read()[:200]!r}")
             failed = True

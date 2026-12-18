@@ -1,5 +1,20 @@
 # Appliance Clock Sync
 
+> **Dec 18, 2026: SmartThings now needs a paid API plan ($4.99/mo), so its calls fail with
+> HTTP 402.** Power alerts now come from a home heartbeat instead (below). Clocks are no
+> longer set automatically: the "Power back" alert tells you to tap **Sync time** in the
+> SmartThings app. To bring automatic clocks back after subscribing, set the repo variable
+> `ST_ENABLED` to `1`.
+
+## Home heartbeat (power detection)
+
+`heartbeat.sh` runs every minute from cron on a device at home on plain wall power (not on
+a UPS), and writes `<now>,<boot time>` to the `HOME_HEARTBEAT` repo variable using a
+fine-grained token (this repo only, Variables read/write) kept in `~/.heartbeat_token`.
+No ping for 4 minutes = "Power OUT". When pings return, a restarted device means the power
+came back ("Power back", tap Sync time); a device that never restarted means it was the
+internet ("Home back online", not counted as an outage).
+
 Resets the Samsung range and microwave clocks after power outages, with no taps.
 
 A GitHub Actions job sends the current St. Thomas time to both appliances through
